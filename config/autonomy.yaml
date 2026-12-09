@@ -1,0 +1,21 @@
+autonomy:
+  level: supervised
+
+  permissions:
+    read_files: true
+    modify_files: true
+    run_commands: true
+    run_tests: true
+    create_branches: true
+    commit_changes: true
+    push_branches: true
+    create_pull_requests: true
+    merge_to_main: false
+    deploy_to_production: false
+
+  requirements:
+    tests_must_pass: true
+    reviewer_must_approve: true
+    max_iterations: 3
+    require_human_approval_before_merge: true
+    require_human_approval_before_deploy: true

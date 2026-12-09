@@ -1,0 +1,35 @@
+# Every role calls Grok through xAI's OpenAI-compatible endpoint.
+# The openai provider posts to {base_url}/chat/completions and sends the key
+# as a bearer token. The key is read from XAI_API_KEY. It is not stored here.
+models:
+  planner:
+    provider: openai
+    model: grok-4.7
+    temperature: 0.2
+    max_output_tokens: 4096
+    base_url: https://api.x.ai/v1
+    api_key_env: XAI_API_KEY
+
+  developer:
+    provider: openai
+    model: grok-4.7
+    temperature: 0.1
+    max_output_tokens: 4096
+    base_url: https://api.x.ai/v1
+    api_key_env: XAI_API_KEY
+
+  tester:
+    provider: openai
+    model: grok-4.7
+    temperature: 0.0
+    max_output_tokens: 4096
+    base_url: https://api.x.ai/v1
+    api_key_env: XAI_API_KEY
+
+  reviewer:
+    provider: openai
+    model: grok-4.7
+    temperature: 0.0
+    max_output_tokens: 4096
+    base_url: https://api.x.ai/v1
+    api_key_env: XAI_API_KEY
