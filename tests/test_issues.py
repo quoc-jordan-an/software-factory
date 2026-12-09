@@ -1,8 +1,9 @@
-"""factory issues selects a GitHub repository and leaves it untouched."""
+"""factory issues selects a GitHub repository and takes ready issues."""
 
 from __future__ import annotations
 
 from dataclasses import dataclass
+from types import SimpleNamespace
 
 import pytest
 from typer.testing import CliRunner
@@ -20,10 +21,19 @@ class _Issue:
     title: str
     body: str
     labels: tuple[str, ...]
+    created_at: str = ""
+    assignees: tuple[str, ...] = ()
 
 
-def _issue(number: int, *labels: str, title: str = "Title", body: str = "Body") -> _Issue:
-    return _Issue(number, title, body, labels)
+def _issue(
+    number: int,
+    *labels: str,
+    title: str = "Title",
+    body: str = "Body",
+    created_at: str = "",
+    assignees: tuple[str, ...] = (),
+) -> _Issue:
+    return _Issue(number, title, body, labels, created_at, assignees)
 
 
 class FakeGitHub:
@@ -64,6 +74,21 @@ def _install(monkeypatch: pytest.MonkeyPatch, github: FakeGitHub) -> None:
 
 def _run(repo: str):
     return runner.invoke(app, ["issues", "--repo", repo])
+
+
+def _stub_factory(monkeypatch: pytest.MonkeyPatch, github: FakeGitHub, task_ids: list[str]) -> list[tuple]:
+    """Replace the factory start with a stub that records the task and returns exit 0."""
+
+    started: list[tuple] = []
+    remaining = list(task_ids)
+
+    def start(repo: str, task: str):
+        claim = tuple(event for event in github.events if event[0] in {"add", "remove"})
+        started.append((repo, task, claim))
+        return SimpleNamespace(task_id=remaining.pop(0), exit_code=0)
+
+    monkeypatch.setattr("software_factory.cli.main._start_queued_task", start, raising=False)
+    return started
 
 
 @pytest.mark.parametrize(
@@ -174,18 +199,351 @@ def test_the_command_exits_after_a_single_pass(monkeypatch: pytest.MonkeyPatch):
     assert [event for event in github.events if event[0] not in {"labels", "list"}] == []
 
 
-def test_an_eligible_issue_is_left_untouched(monkeypatch: pytest.MonkeyPatch):
+def test_an_assigned_issue_labeled_ready_for_agent_is_taken(monkeypatch: pytest.MonkeyPatch):
     github = FakeGitHub(
         {"ready-for-agent"},
-        [_issue(3, "ready-for-agent", title="Add a command", body="Ship the change.")],
+        [
+            _issue(
+                12,
+                "ready-for-agent",
+                title="Add a command",
+                body="Ship the change.",
+                assignees=("ada",),
+            )
+        ],
     )
     _install(monkeypatch, github)
-
-    def refuse_factory(*_args, **_kwargs):
-        raise AssertionError("factory started")
-
-    monkeypatch.setattr("software_factory.cli.main.WorkflowRunner", refuse_factory)
+    started = _stub_factory(monkeypatch, github, ["task-assigned"])
+    monkeypatch.setenv("XAI_API_KEY", "test-key")
     result = _run(REPO)
     assert result.exit_code == 0, result.stdout + result.stderr
+    assert started == [
+        (
+            REPO,
+            "Add a command\n\nShip the change.",
+            (
+                ("add", SLUG, 12, "factory:running"),
+                ("remove", SLUG, 12, "ready-for-agent"),
+            ),
+        )
+    ]
+
+
+def test_factory_running_is_created_when_missing_then_added_before_ready_is_removed(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    github = FakeGitHub(
+        {"ready-for-agent"},
+        [_issue(6, "ready-for-agent", title="Claim me", body="Please.")],
+    )
+    _install(monkeypatch, github)
+    _stub_factory(monkeypatch, github, ["task-claim"])
+    monkeypatch.setenv("XAI_API_KEY", "test-key")
+    result = _run(REPO)
+    assert result.exit_code == 0, result.stdout + result.stderr
+    claim = [event for event in github.events if event[0] in {"create", "add", "remove"}]
+    assert claim == [
+        ("create", SLUG, "factory:running"),
+        ("add", SLUG, 6, "factory:running"),
+        ("remove", SLUG, 6, "ready-for-agent"),
+    ]
+
+
+def test_factory_running_is_not_created_when_the_repository_already_has_it(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    github = FakeGitHub(
+        {"ready-for-agent", "factory:running"},
+        [_issue(6, "ready-for-agent", title="Claim me", body="Please.")],
+    )
+    _install(monkeypatch, github)
+    _stub_factory(monkeypatch, github, ["task-claim"])
+    monkeypatch.setenv("XAI_API_KEY", "test-key")
+    result = _run(REPO)
+    assert result.exit_code == 0, result.stdout + result.stderr
+    assert ("create", SLUG, "factory:running") not in github.events
+    assert ("add", SLUG, 6, "factory:running") in github.events
+    assert ("remove", SLUG, 6, "ready-for-agent") in github.events
+
+
+def test_provider_checks_run_after_an_eligible_issue_is_known_and_before_the_claim(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    github = FakeGitHub(
+        {"ready-for-agent"},
+        [_issue(6, "ready-for-agent", title="Claim me", body="Please.")],
+    )
+    _install(monkeypatch, github)
+    started = _stub_factory(monkeypatch, github, ["task-claim"])
+    monkeypatch.delenv("XAI_API_KEY", raising=False)
+    result = _run(REPO)
+    assert result.exit_code == 1
+    assert "Provider configuration is not usable" in result.stderr
     assert github.events == [("labels", SLUG), ("list", SLUG)]
-    assert "Task ID" not in result.stdout
+    assert started == []
+
+
+def test_a_pass_with_no_eligible_issue_does_not_check_providers(monkeypatch: pytest.MonkeyPatch):
+    github = FakeGitHub(
+        {"ready-for-agent"},
+        [_issue(4, "needs-info", title="Draft", body="Not ready.")],
+    )
+    _install(monkeypatch, github)
+    monkeypatch.delenv("XAI_API_KEY", raising=False)
+    result = _run(REPO)
+    assert result.exit_code == 0, result.stdout + result.stderr
+    assert "Provider configuration" not in result.stderr
+    assert github.events == [("labels", SLUG), ("list", SLUG)]
+
+
+def test_a_completed_run_comments_with_the_task_id_branch_and_completed_words(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    github = FakeGitHub(
+        {"ready-for-agent", "factory:running"},
+        [_issue(12, "ready-for-agent", title="Add a command", body="Ship the change.")],
+    )
+    _install(monkeypatch, github)
+    _stub_factory(monkeypatch, github, ["task-assigned"])
+    monkeypatch.setenv("XAI_API_KEY", "test-key")
+    result = _run(REPO)
+    assert result.exit_code == 0, result.stdout + result.stderr
+    assert (
+        "comment",
+        SLUG,
+        12,
+        "The run completed.\nTask id: task-assigned\nBranch: factory/task-assigned",
+    ) in github.events
+
+
+def test_the_issue_is_closed_only_after_the_completed_comment(monkeypatch: pytest.MonkeyPatch):
+    github = FakeGitHub(
+        {"ready-for-agent", "factory:running"},
+        [_issue(12, "ready-for-agent", title="Add a command", body="Ship the change.")],
+    )
+    _install(monkeypatch, github)
+    _stub_factory(monkeypatch, github, ["task-assigned"])
+    monkeypatch.setenv("XAI_API_KEY", "test-key")
+    result = _run(REPO)
+    assert result.exit_code == 0, result.stdout + result.stderr
+    comment = (
+        "comment",
+        SLUG,
+        12,
+        "The run completed.\nTask id: task-assigned\nBranch: factory/task-assigned",
+    )
+    close = ("close", SLUG, 12)
+    assert comment in github.events
+    assert close in github.events
+    assert github.events.index(comment) < github.events.index(close)
+
+
+def test_a_ready_bug_is_taken_before_an_older_ready_issue_that_is_not_a_bug(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    github = FakeGitHub(
+        {"ready-for-agent", "bug", "factory:running"},
+        [
+            _issue(
+                2,
+                "ready-for-agent",
+                title="Older feature",
+                body="Feature body.",
+                created_at="2019-01-01T00:00:00Z",
+            ),
+            _issue(
+                4,
+                "ready-for-agent",
+                "bug",
+                title="Newer bug",
+                body="New bug.",
+                created_at="2021-01-01T00:00:00Z",
+            ),
+        ],
+    )
+    _install(monkeypatch, github)
+    started = _stub_factory(monkeypatch, github, ["task-bug", "task-feature"])
+    monkeypatch.setenv("XAI_API_KEY", "test-key")
+    result = _run(REPO)
+    assert result.exit_code == 0, result.stdout + result.stderr
+    assert [event for event in github.events if event[0] == "add"] == [
+        ("add", SLUG, 4, "factory:running"),
+        ("add", SLUG, 2, "factory:running"),
+    ]
+    assert [item[1] for item in started] == [
+        "Newer bug\n\nNew bug.",
+        "Older feature\n\nFeature body.",
+    ]
+
+
+def test_the_older_bug_is_taken_before_a_newer_bug(monkeypatch: pytest.MonkeyPatch):
+    github = FakeGitHub(
+        {"ready-for-agent", "bug", "factory:running"},
+        [
+            _issue(
+                4,
+                "ready-for-agent",
+                "bug",
+                title="Newer bug",
+                body="New bug.",
+                created_at="2021-01-01T00:00:00Z",
+            ),
+            _issue(
+                3,
+                "ready-for-agent",
+                "bug",
+                title="Older bug",
+                body="Old bug.",
+                created_at="2020-01-01T00:00:00Z",
+            ),
+        ],
+    )
+    _install(monkeypatch, github)
+    started = _stub_factory(monkeypatch, github, ["task-old", "task-new"])
+    monkeypatch.setenv("XAI_API_KEY", "test-key")
+    result = _run(REPO)
+    assert result.exit_code == 0, result.stdout + result.stderr
+    assert [event for event in github.events if event[0] == "add"] == [
+        ("add", SLUG, 3, "factory:running"),
+        ("add", SLUG, 4, "factory:running"),
+    ]
+    assert [item[1] for item in started] == [
+        "Older bug\n\nOld bug.",
+        "Newer bug\n\nNew bug.",
+    ]
+
+
+def test_the_older_non_bug_is_taken_before_a_newer_non_bug_after_the_bugs(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    github = FakeGitHub(
+        {"ready-for-agent", "bug", "factory:running"},
+        [
+            _issue(
+                2,
+                "ready-for-agent",
+                title="Newer feature",
+                body="New feature.",
+                created_at="2022-01-01T00:00:00Z",
+            ),
+            _issue(
+                3,
+                "ready-for-agent",
+                "bug",
+                title="Older bug",
+                body="Old bug.",
+                created_at="2020-01-01T00:00:00Z",
+            ),
+            _issue(
+                4,
+                "ready-for-agent",
+                "bug",
+                title="Newer bug",
+                body="New bug.",
+                created_at="2021-01-01T00:00:00Z",
+            ),
+            _issue(
+                1,
+                "ready-for-agent",
+                title="Older feature",
+                body="Old feature.",
+                created_at="2019-01-01T00:00:00Z",
+            ),
+        ],
+    )
+    _install(monkeypatch, github)
+    started = _stub_factory(monkeypatch, github, ["task-old-bug", "task-new-bug", "task-old", "task-new"])
+    monkeypatch.setenv("XAI_API_KEY", "test-key")
+    result = _run(REPO)
+    assert result.exit_code == 0, result.stdout + result.stderr
+    assert [event for event in github.events if event[0] == "add"] == [
+        ("add", SLUG, 3, "factory:running"),
+        ("add", SLUG, 4, "factory:running"),
+        ("add", SLUG, 1, "factory:running"),
+        ("add", SLUG, 2, "factory:running"),
+    ]
+    assert [item[1] for item in started] == [
+        "Older bug\n\nOld bug.",
+        "Newer bug\n\nNew bug.",
+        "Older feature\n\nOld feature.",
+        "Newer feature\n\nNew feature.",
+    ]
+
+
+def test_the_next_issue_starts_when_the_previous_run_exits_0(monkeypatch: pytest.MonkeyPatch):
+    github = FakeGitHub(
+        {"ready-for-agent", "factory:running"},
+        [
+            _issue(
+                1,
+                "ready-for-agent",
+                title="First",
+                body="Do the first.",
+                created_at="2020-01-01T00:00:00Z",
+            ),
+            _issue(
+                2,
+                "ready-for-agent",
+                title="Second",
+                body="Do the second.",
+                created_at="2021-01-01T00:00:00Z",
+            ),
+        ],
+    )
+    _install(monkeypatch, github)
+    started = _stub_factory(monkeypatch, github, ["task-first", "task-second"])
+    monkeypatch.setenv("XAI_API_KEY", "test-key")
+    result = _run(REPO)
+    assert result.exit_code == 0, result.stdout + result.stderr
+    assert [item[1] for item in started] == [
+        "First\n\nDo the first.",
+        "Second\n\nDo the second.",
+    ]
+    assert github.events.index(("close", SLUG, 1)) < github.events.index(
+        ("add", SLUG, 2, "factory:running")
+    )
+    assert (
+        "comment",
+        SLUG,
+        2,
+        "The run completed.\nTask id: task-second\nBranch: factory/task-second",
+    ) in github.events
+    assert ("close", SLUG, 2) in github.events
+
+
+def test_a_later_pass_leaves_a_claimed_issue_alone_until_it_is_ready_again(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    github = FakeGitHub(
+        {"ready-for-agent", "factory:running"},
+        [_issue(9, "factory:running", title="Claimed", body="In progress.")],
+    )
+    _install(monkeypatch, github)
+    started = _stub_factory(monkeypatch, github, ["task-should-not-run"])
+    monkeypatch.delenv("XAI_API_KEY", raising=False)
+    result = _run(REPO)
+    assert result.exit_code == 0, result.stdout + result.stderr
+    assert started == []
+    assert github.events == [("labels", SLUG), ("list", SLUG)]
+
+
+def test_an_issue_with_a_title_and_an_empty_body_is_eligible(monkeypatch: pytest.MonkeyPatch):
+    github = FakeGitHub(
+        {"ready-for-agent"},
+        [_issue(4, "ready-for-agent", title="Fix the prompt", body="")],
+    )
+    _install(monkeypatch, github)
+    started = _stub_factory(monkeypatch, github, ["task-empty"])
+    monkeypatch.setenv("XAI_API_KEY", "test-key")
+    result = _run(REPO)
+    assert result.exit_code == 0, result.stdout + result.stderr
+    assert started == [
+        (
+            REPO,
+            "Fix the prompt",
+            (
+                ("add", SLUG, 4, "factory:running"),
+                ("remove", SLUG, 4, "ready-for-agent"),
+            ),
+        )
+    ]

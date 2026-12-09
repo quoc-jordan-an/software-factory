@@ -19,7 +19,7 @@ A missing key or an unreachable Ollama server exits before any clone.
 
 ## Issues
 
-`factory issues --repo` reads one target repository and then returns.
+`factory issues --repo` takes one pass over the open issues on a target repository.
 The command is `issues` on `app` in `src/software_factory/cli/main.py`.
 `--repo` accepts an `https` GitHub URL, an `ssh://` GitHub URL, or a `git@github.com:owner/repo.git` URL.
 `github_ssh_url` in `src/software_factory/repository/git.py` turns those three forms into the same `owner/repo` repository.
@@ -30,10 +30,26 @@ When the repository has no `ready-for-agent` label, the command does not list or
 When that label is present, the command lists open issues once through `GhIssueTracker.list_issues`.
 An open issue without `ready-for-agent` is left alone, including an issue labeled only `bug`.
 An issue labeled `factory:running` is not taken.
-When no eligible issue remains, the command exits 0.
-When an eligible issue exists, the command exits 0 and does not add a label, remove a label, comment, close, or start the factory.
+When no eligible issue remains, the command exits 0 and does not check providers.
+An eligible issue is labeled `ready-for-agent` and is not labeled `factory:running`.
+An assigned issue is eligible.
+An issue with a title and an empty body is eligible, and its task text is the title alone.
+Otherwise the task text is the title and then the body.
+A ready bug is taken before an older ready issue that is not a bug.
+The older bug is taken before a newer bug.
+After the bugs, the older non-bug is taken before the newer non-bug.
+Provider checks run through `_require_providers` after an eligible issue is known and before the first claim.
+A failed provider check exits before any issue is labeled.
+When `factory:running` is missing from the repository, the command creates that label before the first claim.
+The command adds `factory:running` and then removes `ready-for-agent`.
+The existing factory starts only after that claim and performs the task.
+The queue does not ask for an interactive approval.
+On exit 0, the command comments with the task id, the branch `factory/<task-id>`, and the words that the run completed.
+The issue is closed only after that comment succeeds.
+The next issue starts when the previous run exits 0.
 The command returns after that single pass.
 It does not watch for new issues.
+A later pass leaves a claimed issue alone until a person removes `factory:running` and adds `ready-for-agent` again.
 
 ## Objects created for a run
 
