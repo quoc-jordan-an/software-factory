@@ -1,0 +1,34 @@
+#!/usr/bin/env bash
+# Enable in a clone with: git config core.hooksPath .githooks
+# Skip in this clone with: git config softwarefactory.prePush false
+
+set -euo pipefail
+
+remote="${1:-}"
+if [[ "$remote" != "origin" ]]; then
+  exit 0
+fi
+
+cd "$(git rev-parse --show-toplevel)"
+
+pre_push="$(git config --get softwarefactory.prePush || true)"
+if [[ "$pre_push" == "false" ]]; then
+  echo "pre-push: skipped because softwarefactory.prePush is false." >&2
+  exit 0
+fi
+
+if [[ ! -x .venv/bin/python ]]; then
+  echo "pre-push: .venv/bin/python is missing." >&2
+  exit 1
+fi
+
+if [[ -f .env ]]; then
+  set -a
+  # shellcheck disable=SC1091
+  source .env
+  set +a
+fi
+
+unset SOFTWARE_FACTORY_INTEGRATION
+.venv/bin/python -m pytest </dev/null
+scripts/live-pass.sh

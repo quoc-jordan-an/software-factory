@@ -56,6 +56,18 @@ pip install -e ".[dev]"
 pytest
 ```
 
+`pytest` skips the live pass.
+A push to `origin` runs the fake suite and then that pass.
+The hook loads `.env` before it starts.
+Turn the hook on with `git config core.hooksPath .githooks`.
+Skip it in this clone with `git config softwarefactory.prePush false`.
+Turn that skip off with `git config softwarefactory.prePush true`.
+Run the live pass by itself with `scripts/live-pass.sh`.
+
+```bash
+scripts/live-pass.sh
+```
+
 `pytest` is also a runtime dependency because Python repositories are tested with `python -m pytest` when that is the command the repository's files imply.
 
 ## Environment variables

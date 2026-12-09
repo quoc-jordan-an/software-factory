@@ -52,6 +52,22 @@ def test_environment_scrub_removes_secrets_unless_explicitly_allowed():
     assert env["PATH"] == "/usr/bin"
 
 
+def test_git_config_keys_survive_the_secret_scrub():
+    env = scrub_env(
+        {
+            "PATH": "/usr/bin",
+            "OPENAI_API_KEY": "sk-secret",
+            "GIT_CONFIG_COUNT": "1",
+            "GIT_CONFIG_KEY_0": "user.email",
+            "GIT_CONFIG_VALUE_0": "dev@example.com",
+        }
+    )
+    assert env["GIT_CONFIG_COUNT"] == "1"
+    assert env["GIT_CONFIG_KEY_0"] == "user.email"
+    assert env["GIT_CONFIG_VALUE_0"] == "dev@example.com"
+    assert "OPENAI_API_KEY" not in env
+
+
 def test_redaction_removes_keys_from_logs():
     text = "failed for sk-test-secret and https://user:password@github.com/acme/repo.git"
     cleaned = redact(text)
