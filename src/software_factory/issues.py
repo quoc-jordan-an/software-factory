@@ -1,4 +1,4 @@
-"""One pass over the open issues on a GitHub target repository."""
+"""Claim ready issues on a GitHub target repository and start one task at a time."""
 
 from __future__ import annotations
 
@@ -10,10 +10,12 @@ from software_factory.exceptions import SoftwareFactoryError
 from software_factory.repository.git import github_ssh_url
 
 READY_LABEL = "ready-for-agent"
+RUNNING_LABEL = "factory:running"
+BUG_LABEL = "bug"
 
 
 class IssueCommandError(SoftwareFactoryError):
-    """GitHub could not be listed."""
+    """GitHub could not be listed or updated."""
 
 
 def github_repo_slug(url: str) -> str:
@@ -34,8 +36,30 @@ class RemoteIssue:
     created_at: str
 
 
+@dataclass(frozen=True)
+class TaskOutcome:
+    task_id: str
+    exit_code: int
+
+
+def completed_comment(task_id: str) -> str:
+    """Comment left on an issue after the factory run exits 0."""
+
+    return f"The run completed.\nTask id: {task_id}\nBranch: factory/{task_id}"
+
+
+def task_text(issue: RemoteIssue) -> str:
+    """The task words are the issue title and then the body."""
+
+    title = issue.title.strip()
+    body = issue.body.strip()
+    if not body:
+        return title
+    return f"{title}\n\n{body}"
+
+
 class GhIssueTracker:
-    """Issue labels and open issues through the GitHub CLI."""
+    """Issue labels, comments, and closes through the GitHub CLI."""
 
     def list_labels(self, repo: str) -> set[str]:
         payload = _loads(self._gh(["label", "list", "--repo", repo, "--limit", "200", "--json", "name"]))
@@ -73,6 +97,33 @@ class GhIssueTracker:
             )
         return issues
 
+    def create_label(self, repo: str, name: str) -> None:
+        self._gh(
+            [
+                "label",
+                "create",
+                name,
+                "--repo",
+                repo,
+                "--color",
+                "1D76DB",
+                "--description",
+                "The factory is working on this issue.",
+            ]
+        )
+
+    def add_label(self, repo: str, number: int, label: str) -> None:
+        self._gh(["issue", "edit", str(number), "--repo", repo, "--add-label", label])
+
+    def remove_label(self, repo: str, number: int, label: str) -> None:
+        self._gh(["issue", "edit", str(number), "--repo", repo, "--remove-label", label])
+
+    def comment(self, repo: str, number: int, body: str) -> None:
+        self._gh(["issue", "comment", str(number), "--repo", repo, "--body", body])
+
+    def close(self, repo: str, number: int) -> None:
+        self._gh(["issue", "close", str(number), "--repo", repo, "--reason", "completed"])
+
     def _gh(self, args: list[str]) -> str:
         process = subprocess.run(["gh", *args], capture_output=True, text=True, check=False)
         if process.returncode != 0:
@@ -81,16 +132,49 @@ class GhIssueTracker:
         return process.stdout
 
 
-def run_issue_pass(repo_url: str, tracker: GhIssueTracker) -> int:
-    """Read one repository once and do not label, comment, close, or start the factory."""
+def run_issue_pass(repo_url: str, tracker: GhIssueTracker, start_task=None, prepare=None) -> int:
+    """Claim each ready issue and start one factory task for it.
+
+    ``prepare`` runs after an eligible issue is known and before the first claim.
+    """
 
     slug = github_repo_slug(repo_url)
     labels = tracker.list_labels(slug)
     if READY_LABEL not in labels:
         return 0
-    # One read of the open issues. This pass does not label, comment, or close.
-    tracker.list_issues(slug)
+    selected = _ready_issues(tracker.list_issues(slug))
+    if not selected or start_task is None:
+        return 0
+    if prepare is not None:
+        prepare()
+    if RUNNING_LABEL not in labels:
+        tracker.create_label(slug, RUNNING_LABEL)
+    for issue in selected:
+        tracker.add_label(slug, issue.number, RUNNING_LABEL)
+        tracker.remove_label(slug, issue.number, READY_LABEL)
+        outcome = start_task(repo_url, task_text(issue))
+        if outcome.exit_code != 0:
+            return outcome.exit_code
+        tracker.comment(slug, issue.number, completed_comment(outcome.task_id))
+        tracker.close(slug, issue.number)
     return 0
+
+
+def _ready_issues(issues: list) -> list:
+    ready = [
+        issue
+        for issue in issues
+        if READY_LABEL in issue.labels and RUNNING_LABEL not in issue.labels
+    ]
+    bugs = sorted(
+        (issue for issue in ready if BUG_LABEL in issue.labels),
+        key=lambda issue: issue.created_at,
+    )
+    others = sorted(
+        (issue for issue in ready if BUG_LABEL not in issue.labels),
+        key=lambda issue: issue.created_at,
+    )
+    return bugs + others
 
 
 def _label_names(items: object) -> tuple[str, ...]:

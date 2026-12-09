@@ -15,7 +15,7 @@ from software_factory import __version__
 from software_factory.config.loader import apply_workspace_override, collect_startup_errors, load_settings
 from software_factory.config.schema import ROLES
 from software_factory.exceptions import ConfigError, SoftwareFactoryError
-from software_factory.issues import GhIssueTracker, IssueCommandError, run_issue_pass
+from software_factory.issues import GhIssueTracker, IssueCommandError, TaskOutcome, run_issue_pass
 from software_factory.logging_utils import configure_logging
 from software_factory.providers.factory import ProviderFactory
 from software_factory.repository.git import GitWorkspace
@@ -63,10 +63,15 @@ def run(
 def issues(
     repo: str = typer.Option(..., "--repo", help="GitHub URL of the target repository."),
 ) -> None:
-    """Read a GitHub target repository once and leave its issues untouched."""
+    """Take ready GitHub issues on a target repository, one at a time."""
+
+    configure_logging()
+
+    def prepare() -> None:
+        _require_providers(_settings(None, None))
 
     try:
-        code = run_issue_pass(repo, GhIssueTracker())
+        code = run_issue_pass(repo, GhIssueTracker(), _start_queued_task, prepare)
     except ValueError as exc:
         typer.echo(f"Error: {exc}", err=True)
         raise typer.Exit(1) from exc
@@ -74,6 +79,22 @@ def issues(
         typer.echo(f"Error: {exc}", err=True)
         raise typer.Exit(1) from exc
     raise typer.Exit(code)
+
+
+def _start_queued_task(repo: str, task: str) -> TaskOutcome:
+    """Start the existing factory for one claimed issue and do not ask for approval."""
+
+    settings = _settings(None, None)
+    chosen = new_task_id()
+    typer.echo(f"Task ID: {chosen}")
+    workflow = WorkflowRunner(settings)
+    try:
+        state = asyncio.run(workflow.start(repo, task, chosen))
+    except SoftwareFactoryError as exc:
+        typer.echo(f"Error: {exc}", err=True)
+        return TaskOutcome(chosen, 1)
+    _print_outcome(state)
+    return TaskOutcome(str(state.get("task_id") or chosen), exit_code_for(state))
 
 
 @app.command("config")
