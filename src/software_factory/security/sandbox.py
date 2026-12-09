@@ -75,6 +75,11 @@ def scrub_env(source: dict[str, str] | None = None, *, allow: set[str] | None = 
         if key in allow:
             cleaned[key] = value
             continue
+        # Git's GIT_CONFIG_KEY_* names look like secrets. gh invokes git, and git
+        # requires the matching KEY and VALUE whenever GIT_CONFIG_COUNT is set.
+        if key.startswith("GIT_CONFIG_"):
+            cleaned[key] = value
+            continue
         if _SECRET_ENV.search(key):
             continue
         if key in {"SSH_AUTH_SOCK", "SSH_AGENT_PID"} and key not in allow:

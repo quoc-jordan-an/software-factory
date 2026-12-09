@@ -68,7 +68,7 @@ The next issue starts only after an exit code of 0.
 - GitHub is replaced by a fake that records labels, comments, and closes.
 - The factory start is replaced by a stub that returns a task id and an exit code.
 - Prior art is the existing CLI test that invokes `factory run` and asserts on the printed outcome.
-- One live pass against `https://github.com/quoc-jordan-an/test-repo-for-factory` checks that a real `ready-for-agent` issue is claimed and handed to the factory.
+- `tests/test_integration.py` is the live pass: a push to origin runs `factory issues` against `https://github.com/quoc-jordan-an/test-repo-for-factory` for an issue that prints one UUID from `token.py`, and the pass requires that print, an open pull request, and a closed issue.
 
 ## Out of Scope
 
