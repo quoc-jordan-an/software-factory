@@ -15,6 +15,7 @@ from software_factory import __version__
 from software_factory.config.loader import apply_workspace_override, collect_startup_errors, load_settings
 from software_factory.config.schema import ROLES
 from software_factory.exceptions import ConfigError, SoftwareFactoryError
+from software_factory.issues import GhIssueTracker, IssueCommandError, run_issue_pass
 from software_factory.logging_utils import configure_logging
 from software_factory.providers.factory import ProviderFactory
 from software_factory.repository.git import GitWorkspace
@@ -56,6 +57,23 @@ def run(
         raise typer.Exit(1) from exc
     _print_outcome(state)
     raise typer.Exit(exit_code_for(state))
+
+
+@app.command()
+def issues(
+    repo: str = typer.Option(..., "--repo", help="GitHub URL of the target repository."),
+) -> None:
+    """Read a GitHub target repository once and leave its issues untouched."""
+
+    try:
+        code = run_issue_pass(repo, GhIssueTracker())
+    except ValueError as exc:
+        typer.echo(f"Error: {exc}", err=True)
+        raise typer.Exit(1) from exc
+    except IssueCommandError as exc:
+        typer.echo(f"Error: {exc}", err=True)
+        raise typer.Exit(1) from exc
+    raise typer.Exit(code)
 
 
 @app.command("config")
