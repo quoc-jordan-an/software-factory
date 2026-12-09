@@ -47,6 +47,12 @@ The queue does not ask for an interactive approval.
 On exit 0, the command comments with the task id, the branch `factory/<task-id>`, and the words that the run completed.
 The issue is closed only after that comment succeeds.
 The next issue starts when the previous run exits 0.
+On exit 1, the command comments that the run failed, with the task id and the branch `factory/<task-id>`, leaves the issue open, and exits 1.
+On exit 2, the command comments that the run is waiting for `factory approve <task-id>`, with the task id and the branch, leaves the issue open, and exits 2.
+The pass stops after exit 1 or exit 2, and the next issue does not start.
+A failed comment stops the pass without closing the issue, and the command exits 1.
+A failed close after a completed comment stops the pass, and the command exits 1.
+The next issue does not start when a comment fails or when a close fails.
 The command returns after that single pass.
 It does not watch for new issues.
 A later pass leaves a claimed issue alone until a person removes `factory:running` and adds `ready-for-agent` again.
