@@ -81,20 +81,21 @@ def issues(
     raise typer.Exit(code)
 
 
-def _start_queued_task(repo: str, task: str) -> TaskOutcome:
+def _start_queued_task(repo: str, task: str, task_id: str) -> TaskOutcome:
     """Start the existing factory for one claimed issue and do not ask for approval."""
 
-    settings = _settings(None, None)
-    chosen = new_task_id()
-    typer.echo(f"Task ID: {chosen}")
-    workflow = WorkflowRunner(settings)
+    typer.echo(f"Task ID: {task_id}")
     try:
-        state = asyncio.run(workflow.start(repo, task, chosen))
-    except SoftwareFactoryError as exc:
+        settings = _settings(None, None)
+        workflow = WorkflowRunner(settings)
+        state = asyncio.run(workflow.start(repo, task, task_id))
+    except (KeyboardInterrupt, SystemExit):
+        raise
+    except Exception as exc:
         typer.echo(f"Error: {exc}", err=True)
-        return TaskOutcome(chosen, 1)
+        return TaskOutcome(task_id, 1)
     _print_outcome(state)
-    return TaskOutcome(str(state.get("task_id") or chosen), exit_code_for(state))
+    return TaskOutcome(str(state.get("task_id") or task_id), exit_code_for(state))
 
 
 @app.command("config")

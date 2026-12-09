@@ -24,17 +24,22 @@ The command is `issues` on `app` in `src/software_factory/cli/main.py`.
 `--repo` accepts an `https` GitHub URL, an `ssh://` GitHub URL, or a `git@github.com:owner/repo.git` URL.
 `github_ssh_url` in `src/software_factory/repository/git.py` turns those three forms into the same `owner/repo` repository.
 `run_issue_pass` in `src/software_factory/issues.py` asks `GhIssueTracker` for that repository's labels.
+`GhIssueTracker` keeps requesting the next page of labels until GitHub has no further page.
+A `ready-for-agent` label after the first 200 labels is still found.
 A local path is rejected before any issue is read, and the command exits 1.
 A URL that is not a GitHub URL is rejected before any issue is read, and the command exits 1.
 When the repository has no `ready-for-agent` label, the command does not list or change issues, and it exits 0.
 When that label is present, the command lists open issues once through `GhIssueTracker.list_issues`.
+`GhIssueTracker` keeps requesting the next page of open issues until GitHub has no further page.
+A ready issue after the first 200 open issues is still taken.
 An open issue without `ready-for-agent` is left alone, including an issue labeled only `bug`.
 An issue labeled `factory:running` is not taken.
 When no eligible issue remains, the command exits 0 and does not check providers.
 An eligible issue is labeled `ready-for-agent` and is not labeled `factory:running`.
 An assigned issue is eligible.
 An issue with a title and an empty body is eligible, and its task text is the title alone.
-Otherwise the task text is the title and then the body.
+Otherwise the task text is the title, a blank line, and then the body.
+The title and the body are kept as GitHub returned them.
 A ready bug is taken before an older ready issue that is not a bug.
 The older bug is taken before a newer bug.
 After the bugs, the older non-bug is taken before the newer non-bug.
@@ -48,6 +53,9 @@ On exit 0, the command comments with the task id, the branch `factory/<task-id>`
 The issue is closed only after that comment succeeds.
 The next issue starts when the previous run exits 0.
 On exit 1, the command comments that the run failed, with the task id and the branch `factory/<task-id>`, leaves the issue open, and exits 1.
+When the factory start raises, the command posts that same failure comment, leaves the issue open, does not start the next issue, and exits 1.
+When the start returns no task id, the comment uses the id the queue generated for that run.
+`KeyboardInterrupt` and `SystemExit` are not turned into that failed comment.
 On exit 2, the command comments that the run is waiting for `factory approve <task-id>`, with the task id and the branch, leaves the issue open, and exits 2.
 The pass stops after exit 1 or exit 2, and the next issue does not start.
 A failed comment stops the pass without closing the issue, and the command exits 1.

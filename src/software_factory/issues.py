@@ -8,6 +8,7 @@ from dataclasses import dataclass
 
 from software_factory.exceptions import SoftwareFactoryError
 from software_factory.repository.git import github_ssh_url
+from software_factory.util import new_task_id
 
 READY_LABEL = "ready-for-agent"
 RUNNING_LABEL = "factory:running"
@@ -42,65 +43,48 @@ class TaskOutcome:
     exit_code: int
 
 
+def _task_lines(task_id: str) -> str:
+    return f"Task id: {task_id}\nBranch: factory/{task_id}"
+
+
 def completed_comment(task_id: str) -> str:
     """Comment left on an issue after the factory run exits 0."""
 
-    return f"The run completed.\nTask id: {task_id}\nBranch: factory/{task_id}"
+    return f"The run completed.\n{_task_lines(task_id)}"
 
 
 def failed_comment(task_id: str) -> str:
     """Comment left on an issue after the factory run exits 1."""
 
-    return f"The run failed.\nTask id: {task_id}\nBranch: factory/{task_id}"
+    return f"The run failed.\n{_task_lines(task_id)}"
 
 
 def waiting_comment(task_id: str) -> str:
     """Comment left on an issue after the factory run exits 2."""
 
-    return (
-        f"The run is waiting for `factory approve {task_id}`.\n"
-        f"Task id: {task_id}\n"
-        f"Branch: factory/{task_id}"
-    )
+    return f"The run is waiting for `factory approve {task_id}`.\n{_task_lines(task_id)}"
 
 
 def task_text(issue: RemoteIssue) -> str:
     """The task words are the issue title and then the body."""
 
-    title = issue.title.strip()
-    body = issue.body.strip()
-    if not body:
-        return title
-    return f"{title}\n\n{body}"
+    if not issue.body:
+        return issue.title
+    return f"{issue.title}\n\n{issue.body}"
 
 
 class GhIssueTracker:
     """Issue labels, comments, and closes through the GitHub CLI."""
 
     def list_labels(self, repo: str) -> set[str]:
-        payload = _loads(self._gh(["label", "list", "--repo", repo, "--limit", "200", "--json", "name"]))
+        payload = self._pages(f"repos/{repo}/labels")
         return {str(item["name"]) for item in payload if isinstance(item, dict) and item.get("name")}
 
     def list_issues(self, repo: str) -> list[RemoteIssue]:
-        payload = _loads(
-            self._gh(
-                [
-                    "issue",
-                    "list",
-                    "--repo",
-                    repo,
-                    "--state",
-                    "open",
-                    "--limit",
-                    "200",
-                    "--json",
-                    "number,title,body,labels,createdAt",
-                ]
-            )
-        )
+        payload = self._pages(f"repos/{repo}/issues?state=open")
         issues: list[RemoteIssue] = []
         for item in payload:
-            if not isinstance(item, dict) or "number" not in item:
+            if not isinstance(item, dict) or "number" not in item or "pull_request" in item:
                 continue
             issues.append(
                 RemoteIssue(
@@ -108,10 +92,34 @@ class GhIssueTracker:
                     title=str(item.get("title") or ""),
                     body=str(item.get("body") or ""),
                     labels=_label_names(item.get("labels")),
-                    created_at=str(item.get("createdAt") or ""),
+                    created_at=str(item.get("created_at") or item.get("createdAt") or ""),
                 )
             )
         return issues
+
+    def _pages(self, endpoint: str) -> list:
+        """Read every GitHub page until the response has no further page."""
+
+        page = 1
+        collected: list = []
+        separator = "&" if "?" in endpoint else "?"
+        while True:
+            payload = _loads(
+                self._gh(
+                    [
+                        "api",
+                        "--method",
+                        "GET",
+                        f"{endpoint}{separator}per_page=100&page={page}",
+                    ]
+                )
+            )
+            if not payload:
+                return collected
+            collected.extend(payload)
+            if len(payload) < 100:
+                return collected
+            page += 1
 
     def create_label(self, repo: str, name: str) -> None:
         self._gh(
@@ -123,8 +131,6 @@ class GhIssueTracker:
                 repo,
                 "--color",
                 "1D76DB",
-                "--description",
-                "The factory is working on this issue.",
             ]
         )
 
@@ -148,7 +154,7 @@ class GhIssueTracker:
         return process.stdout
 
 
-def run_issue_pass(repo_url: str, tracker: GhIssueTracker, start_task=None, prepare=None) -> int:
+def run_issue_pass(repo_url: str, tracker: GhIssueTracker, start_task, prepare=None) -> int:
     """Claim each ready issue and start one factory task for it.
 
     ``prepare`` runs after an eligible issue is known and before the first claim.
@@ -159,7 +165,7 @@ def run_issue_pass(repo_url: str, tracker: GhIssueTracker, start_task=None, prep
     if READY_LABEL not in labels:
         return 0
     selected = _ready_issues(tracker.list_issues(slug))
-    if not selected or start_task is None:
+    if not selected:
         return 0
     if prepare is not None:
         prepare()
@@ -168,16 +174,24 @@ def run_issue_pass(repo_url: str, tracker: GhIssueTracker, start_task=None, prep
     for issue in selected:
         tracker.add_label(slug, issue.number, RUNNING_LABEL)
         tracker.remove_label(slug, issue.number, READY_LABEL)
-        outcome = start_task(repo_url, task_text(issue))
+        task_id = new_task_id()
+        try:
+            outcome = start_task(repo_url, task_text(issue), task_id)
+        except (KeyboardInterrupt, SystemExit):
+            raise
+        except Exception:
+            tracker.comment(slug, issue.number, failed_comment(task_id))
+            return 1
+        reported = outcome.task_id or task_id
         if outcome.exit_code != 0:
             body = (
-                waiting_comment(outcome.task_id)
+                waiting_comment(reported)
                 if outcome.exit_code == 2
-                else failed_comment(outcome.task_id)
+                else failed_comment(reported)
             )
             tracker.comment(slug, issue.number, body)
             return outcome.exit_code
-        tracker.comment(slug, issue.number, completed_comment(outcome.task_id))
+        tracker.comment(slug, issue.number, completed_comment(reported))
         tracker.close(slug, issue.number)
     return 0
 
