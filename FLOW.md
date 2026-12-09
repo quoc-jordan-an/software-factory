@@ -17,6 +17,24 @@ A missing key or an unreachable Ollama server exits before any clone.
 
 `run` constructs a `WorkflowRunner` from `src/software_factory/workflow/runner.py` and calls `start`.
 
+## Issues
+
+`factory issues --repo` reads one target repository and then returns.
+The command is `issues` on `app` in `src/software_factory/cli/main.py`.
+`--repo` accepts an `https` GitHub URL, an `ssh://` GitHub URL, or a `git@github.com:owner/repo.git` URL.
+`github_ssh_url` in `src/software_factory/repository/git.py` turns those three forms into the same `owner/repo` repository.
+`run_issue_pass` in `src/software_factory/issues.py` asks `GhIssueTracker` for that repository's labels.
+A local path is rejected before any issue is read, and the command exits 1.
+A URL that is not a GitHub URL is rejected before any issue is read, and the command exits 1.
+When the repository has no `ready-for-agent` label, the command does not list or change issues, and it exits 0.
+When that label is present, the command lists open issues once through `GhIssueTracker.list_issues`.
+An open issue without `ready-for-agent` is left alone, including an issue labeled only `bug`.
+An issue labeled `factory:running` is not taken.
+When no eligible issue remains, the command exits 0.
+When an eligible issue exists, the command exits 0 and does not add a label, remove a label, comment, close, or start the factory.
+The command returns after that single pass.
+It does not watch for new issues.
+
 ## Objects created for a run
 
 `WorkflowRunner.__init__` builds four collaborators and stores them on a `Runtime` dataclass in `src/software_factory/workflow/runtime.py`.
