@@ -48,6 +48,22 @@ def completed_comment(task_id: str) -> str:
     return f"The run completed.\nTask id: {task_id}\nBranch: factory/{task_id}"
 
 
+def failed_comment(task_id: str) -> str:
+    """Comment left on an issue after the factory run exits 1."""
+
+    return f"The run failed.\nTask id: {task_id}\nBranch: factory/{task_id}"
+
+
+def waiting_comment(task_id: str) -> str:
+    """Comment left on an issue after the factory run exits 2."""
+
+    return (
+        f"The run is waiting for `factory approve {task_id}`.\n"
+        f"Task id: {task_id}\n"
+        f"Branch: factory/{task_id}"
+    )
+
+
 def task_text(issue: RemoteIssue) -> str:
     """The task words are the issue title and then the body."""
 
@@ -154,6 +170,12 @@ def run_issue_pass(repo_url: str, tracker: GhIssueTracker, start_task=None, prep
         tracker.remove_label(slug, issue.number, READY_LABEL)
         outcome = start_task(repo_url, task_text(issue))
         if outcome.exit_code != 0:
+            body = (
+                waiting_comment(outcome.task_id)
+                if outcome.exit_code == 2
+                else failed_comment(outcome.task_id)
+            )
+            tracker.comment(slug, issue.number, body)
             return outcome.exit_code
         tracker.comment(slug, issue.number, completed_comment(outcome.task_id))
         tracker.close(slug, issue.number)
