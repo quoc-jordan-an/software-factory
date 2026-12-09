@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from dataclasses import dataclass
 from types import SimpleNamespace
 
@@ -9,7 +10,7 @@ import pytest
 from typer.testing import CliRunner
 
 from software_factory.cli.main import app
-from software_factory.issues import IssueCommandError
+from software_factory.issues import GhIssueTracker, IssueCommandError
 
 runner = CliRunner()
 REPO = "https://github.com/quoc-jordan-an/test-repo-for-factory"
@@ -102,7 +103,7 @@ def _stub_factory(
     remaining = list(task_ids)
     codes = list(exit_codes) if exit_codes is not None else [0] * len(task_ids)
 
-    def start(repo: str, task: str):
+    def start(repo: str, task: str, task_id: str = ""):
         claim = tuple(event for event in github.events if event[0] in {"add", "remove"})
         started.append((repo, task, claim))
         return SimpleNamespace(task_id=remaining.pop(0), exit_code=codes.pop(0))
@@ -707,7 +708,7 @@ def test_a_later_pass_leaves_a_claimed_issue_alone_until_it_is_ready_again(
 def test_an_issue_with_a_title_and_an_empty_body_is_eligible(monkeypatch: pytest.MonkeyPatch):
     github = FakeGitHub(
         {"ready-for-agent"},
-        [_issue(4, "ready-for-agent", title="Fix the prompt", body="")],
+        [_issue(4, "ready-for-agent", title="  Fix the heading  ", body="")],
     )
     _install(monkeypatch, github)
     started = _stub_factory(monkeypatch, github, ["task-empty"])
@@ -717,10 +718,216 @@ def test_an_issue_with_a_title_and_an_empty_body_is_eligible(monkeypatch: pytest
     assert started == [
         (
             REPO,
-            "Fix the prompt",
+            "  Fix the heading  ",
             (
                 ("add", SLUG, 4, "factory:running"),
                 ("remove", SLUG, 4, "ready-for-agent"),
             ),
         )
     ]
+
+
+def test_the_task_text_keeps_the_title_and_body_as_github_returned_them(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    github = FakeGitHub(
+        {"ready-for-agent", "factory:running"},
+        [
+            _issue(
+                4,
+                "ready-for-agent",
+                title="  Keep the title  ",
+                body="  Body as written.\n",
+            )
+        ],
+    )
+    _install(monkeypatch, github)
+    started = _stub_factory(monkeypatch, github, ["task-words"])
+    monkeypatch.setenv("XAI_API_KEY", "test-key")
+    result = _run(REPO)
+    assert result.exit_code == 0, result.stdout + result.stderr
+    assert started == [
+        (
+            REPO,
+            "  Keep the title  \n\n  Body as written.\n",
+            (
+                ("add", SLUG, 4, "factory:running"),
+                ("remove", SLUG, 4, "ready-for-agent"),
+            ),
+        )
+    ]
+
+
+def test_a_ready_label_and_issue_past_the_first_200_are_still_read(monkeypatch: pytest.MonkeyPatch):
+    """The tracker reads every GitHub page, so item 201 is not dropped."""
+
+    labels = [{"name": f"label-{index}"} for index in range(200)]
+    labels.append({"name": "ready-for-agent"})
+    issues = [
+        {
+            "number": number,
+            "title": f"Issue {number}",
+            "body": "Body",
+            "labels": [{"name": "bug"}],
+            "created_at": "2020-01-01T00:00:00Z",
+            "createdAt": "2020-01-01T00:00:00Z",
+        }
+        for number in range(1, 201)
+    ]
+    issues.append(
+        {
+            "number": 201,
+            "title": "Past the page",
+            "body": "Still ready.",
+            "labels": [{"name": "ready-for-agent"}],
+            "created_at": "2021-06-01T00:00:00Z",
+            "createdAt": "2021-06-01T00:00:00Z",
+        }
+    )
+
+    def fake_run(argv, **kwargs):
+        args = list(argv)
+        limit = 200
+        if "--limit" in args:
+            limit = int(args[args.index("--limit") + 1])
+        if "label" in args and "list" in args:
+            payload = labels[:limit]
+        elif "issue" in args and "list" in args:
+            payload = issues[:limit]
+        elif "--paginate" in args:
+            endpoint = next(arg for arg in args if arg.startswith("repos/"))
+            payload = labels if endpoint.rsplit("?", 1)[0].endswith("/labels") else issues
+        elif any(arg.startswith("repos/") and "page=" in arg for arg in args):
+            endpoint = next(arg for arg in args if arg.startswith("repos/"))
+            query = endpoint.split("?", 1)[1]
+            page = 1
+            per_page = 100
+            for part in query.split("&"):
+                if part.startswith("page="):
+                    page = int(part.split("=", 1)[1])
+                elif part.startswith("per_page="):
+                    per_page = int(part.split("=", 1)[1])
+            source = labels if "/labels" in endpoint else issues
+            start = (page - 1) * per_page
+            payload = source[start : start + per_page]
+        else:
+            return SimpleNamespace(returncode=1, stdout="", stderr="unexpected gh command")
+        return SimpleNamespace(returncode=0, stdout=json.dumps(payload), stderr="")
+
+    monkeypatch.setattr("software_factory.issues.subprocess.run", fake_run)
+    tracker = GhIssueTracker()
+    assert "ready-for-agent" in tracker.list_labels("acme/widget")
+    listed = tracker.list_issues("acme/widget")
+    assert [issue.number for issue in listed] == list(range(1, 202))
+    assert listed[-1].title == "Past the page"
+    assert listed[-1].body == "Still ready."
+    assert listed[-1].labels == ("ready-for-agent",)
+
+
+def test_a_raised_start_comments_the_failure_and_stops_the_pass(monkeypatch: pytest.MonkeyPatch):
+    github = FakeGitHub(
+        {"ready-for-agent", "factory:running"},
+        [
+            _issue(
+                1,
+                "ready-for-agent",
+                title="First",
+                body="Do the first.",
+                created_at="2020-01-01T00:00:00Z",
+            ),
+            _issue(
+                2,
+                "ready-for-agent",
+                title="Second",
+                body="Do the second.",
+                created_at="2021-01-01T00:00:00Z",
+            ),
+        ],
+    )
+    _install(monkeypatch, github)
+
+    def start(repo: str, task: str, task_id: str = ""):
+        raise RuntimeError("runner exploded")
+
+    monkeypatch.setattr("software_factory.cli.main._start_queued_task", start, raising=False)
+    monkeypatch.setattr(
+        "software_factory.issues.new_task_id",
+        lambda: "task-from-queue",
+        raising=False,
+    )
+    monkeypatch.setenv("XAI_API_KEY", "test-key")
+    result = _run(REPO)
+    assert result.exit_code == 1, result.stdout + result.stderr
+    assert (
+        "comment",
+        SLUG,
+        1,
+        "The run failed.\nTask id: task-from-queue\nBranch: factory/task-from-queue",
+    ) in github.events
+    assert not any(event[0] == "close" for event in github.events)
+    assert ("add", SLUG, 2, "factory:running") not in github.events
+
+
+def test_a_missing_task_id_still_names_the_branch_the_queue_would_have_used(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    github = FakeGitHub(
+        {"ready-for-agent", "factory:running"},
+        [_issue(1, "ready-for-agent", title="First", body="Do the first.")],
+    )
+    _install(monkeypatch, github)
+
+    def start(repo: str, task: str, task_id: str = ""):
+        return SimpleNamespace(task_id="", exit_code=1)
+
+    monkeypatch.setattr("software_factory.cli.main._start_queued_task", start, raising=False)
+    monkeypatch.setattr(
+        "software_factory.issues.new_task_id",
+        lambda: "task-from-queue",
+        raising=False,
+    )
+    monkeypatch.setenv("XAI_API_KEY", "test-key")
+    result = _run(REPO)
+    assert result.exit_code == 1, result.stdout + result.stderr
+    assert (
+        "comment",
+        SLUG,
+        1,
+        "The run failed.\nTask id: task-from-queue\nBranch: factory/task-from-queue",
+    ) in github.events
+    assert not any(event[0] == "close" for event in github.events)
+
+
+def test_keyboard_interrupt_during_start_is_not_a_failed_comment(monkeypatch: pytest.MonkeyPatch):
+    github = FakeGitHub(
+        {"ready-for-agent", "factory:running"},
+        [_issue(1, "ready-for-agent", title="First", body="Do the first.")],
+    )
+    _install(monkeypatch, github)
+
+    def start(repo: str, task: str, task_id: str = ""):
+        raise KeyboardInterrupt()
+
+    monkeypatch.setattr("software_factory.cli.main._start_queued_task", start, raising=False)
+    monkeypatch.setenv("XAI_API_KEY", "test-key")
+    result = _run(REPO)
+    assert result.exit_code == 130
+    assert not any(event[0] == "comment" for event in github.events)
+
+
+def test_system_exit_during_start_is_not_a_failed_comment(monkeypatch: pytest.MonkeyPatch):
+    github = FakeGitHub(
+        {"ready-for-agent", "factory:running"},
+        [_issue(1, "ready-for-agent", title="First", body="Do the first.")],
+    )
+    _install(monkeypatch, github)
+
+    def start(repo: str, task: str, task_id: str = ""):
+        raise SystemExit(3)
+
+    monkeypatch.setattr("software_factory.cli.main._start_queued_task", start, raising=False)
+    monkeypatch.setenv("XAI_API_KEY", "test-key")
+    result = _run(REPO)
+    assert result.exit_code == 3
+    assert isinstance(result.exception, SystemExit)
+    assert not any(event[0] == "comment" for event in github.events)
